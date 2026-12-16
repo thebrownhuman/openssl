@@ -726,6 +726,70 @@ err:
     return ret;
 }
 
+/*
+ * Each sign or verify final squeezes the next block of mu out of the SHAKE256
+ * context, so a repeated final, or a retry after a final that failed because
+ * the signature buffer was too small, must be refused rather than produce a
+ * signature over the wrong mu.
+ */
+static int ml_dsa_sign_message_final_once_test(void)
+{
+    int ret = 0;
+    const char *alg = "ML-DSA-65";
+    EVP_PKEY_CTX *sctx = NULL, *vctx = NULL;
+    EVP_PKEY *key = NULL;
+    EVP_SIGNATURE *sig_alg = NULL;
+    uint8_t *sig = NULL;
+    size_t sig_len = 0, len;
+
+    if (!TEST_ptr(key = do_gen_key(alg, NULL, 0))
+        || !TEST_ptr(sig_alg = EVP_SIGNATURE_fetch(lib_ctx, alg, NULL))
+        || !TEST_ptr(sctx = EVP_PKEY_CTX_new_from_pkey(lib_ctx, key, NULL))
+        || !TEST_ptr(vctx = EVP_PKEY_CTX_new_from_pkey(lib_ctx, key, NULL)))
+        goto err;
+
+    /* A final with a too small buffer fails and cannot be retried */
+    if (!TEST_int_eq(EVP_PKEY_sign_message_init(sctx, sig_alg, NULL), 1)
+        || !TEST_int_eq(EVP_PKEY_sign_message_update(sctx, msg1, sizeof(msg1)), 1)
+        || !TEST_int_eq(EVP_PKEY_sign_message_final(sctx, NULL, &sig_len), 1)
+        || !TEST_ptr(sig = OPENSSL_zalloc(sig_len)))
+        goto err;
+    len = sig_len - 1;
+    if (!TEST_int_eq(EVP_PKEY_sign_message_final(sctx, sig, &len), 0))
+        goto err;
+    len = sig_len;
+    if (!TEST_int_eq(EVP_PKEY_sign_message_final(sctx, sig, &len), 0))
+        goto err;
+
+    /* A successful final cannot be repeated */
+    if (!TEST_int_eq(EVP_PKEY_sign_message_init(sctx, sig_alg, NULL), 1)
+        || !TEST_int_eq(EVP_PKEY_sign_message_update(sctx, msg1, sizeof(msg1)), 1)
+        || !TEST_int_eq(EVP_PKEY_sign_message_final(sctx, sig, &len), 1)
+        || !TEST_size_t_eq(len, sig_len)
+        || !TEST_int_eq(EVP_PKEY_verify_message_init(vctx, sig_alg, NULL), 1)
+        || !TEST_int_eq(EVP_PKEY_verify(vctx, sig, sig_len,
+                            msg1, sizeof(msg1)),
+            1)
+        || !TEST_int_eq(EVP_PKEY_sign_message_final(sctx, sig, &len), 0))
+        goto err;
+
+    /* Nor can a verify final */
+    if (!TEST_int_eq(EVP_PKEY_verify_message_init(vctx, sig_alg, NULL), 1)
+        || !TEST_int_eq(EVP_PKEY_CTX_set_signature(vctx, sig, sig_len), 1)
+        || !TEST_int_eq(EVP_PKEY_verify_message_update(vctx, msg1, sizeof(msg1)), 1)
+        || !TEST_int_eq(EVP_PKEY_verify_message_final(vctx), 1)
+        || !TEST_int_eq(EVP_PKEY_verify_message_final(vctx), 0))
+        goto err;
+    ret = 1;
+err:
+    EVP_PKEY_free(key);
+    EVP_SIGNATURE_free(sig_alg);
+    OPENSSL_free(sig);
+    EVP_PKEY_CTX_free(sctx);
+    EVP_PKEY_CTX_free(vctx);
+    return ret;
+}
+
 static int ml_dsa_priv_pub_bad_t0_test(void)
 {
     int ret = 0;
@@ -920,6 +984,9 @@ int setup_tests(void)
         ADD_ALL_TESTS(ml_dsa_mu_empty_message_final_test,
             2 * OSSL_NELEM(ml_dsa_mu_empty_message_digest));
     }
+    /* Older FIPS providers allow a repeated sign or verify final */
+    if (fips_provider_version_ge(lib_ctx, 4, 2, 0))
+        ADD_TEST(ml_dsa_sign_message_final_once_test);
 
     /*
      * Tested only in the default configuration, with a non-default provider
